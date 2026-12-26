@@ -30,7 +30,7 @@ Write
 - `gs_publish_layers(workspace, store, names[] | all, includeNonSpatial?)`: up to 50 per call, per-item result with warnings or error, geometryless skipped
 - `gs_create_sql_view(workspace, store, name, sql, geometry, geometryType, srid, keyColumn?)`: SQL view on a JDBC store, published as a layer
 - `gs_import_features(workspace, store, name, geojson, title?, abstract?, keywords[]?)`: creates table `name` (at most 50 characters) in an existing vector store, loads the FeatureCollection in one transaction, publishes the layer; returns the publish summary plus `features` and `columns` (`property`, `name`, `type`)
-  - `name` matches `[a-z][a-z0-9_]{0,62}`; an existing table, resource, layer or layer group of that name is refused. On failure the table, feature type and layer of the call are removed.
+  - `name` matches `[a-z][a-z0-9_]{0,49}`; an existing table, resource, layer or layer group of that name is refused. On failure the table, feature type and layer of the call are removed.
   - The store must be writable for the caller: a user needs a `<workspace>.*.w` data rule.
   - 1 to `maxFeatures` features, at most 50 properties, plain values only. Lon/lat EPSG:4326; heights are dropped. One geometry kind per call, single and multi become multi; a feature without geometry is refused.
   - Column types: Boolean, Long, Double, else String; dates stay text. Column names lose accents, become `[a-z0-9_]`, and get `_2`, `_3` when taken or reserved (`fid`, `geom`, PostgreSQL system columns such as `xmin`).
