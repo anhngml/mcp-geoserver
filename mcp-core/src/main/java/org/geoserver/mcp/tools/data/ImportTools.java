@@ -11,8 +11,8 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 import org.geoserver.catalog.Catalog;
+import org.geoserver.catalog.CatalogInfo;
 import org.geoserver.catalog.DataStoreInfo;
-import org.geoserver.catalog.FeatureTypeInfo;
 import org.geoserver.catalog.LayerInfo;
 import org.geoserver.catalog.ResourceInfo;
 import org.geoserver.catalog.WorkspaceInfo;
@@ -39,7 +39,11 @@ import org.geotools.referencing.CRS;
 
 public class ImportTools {
     private static final Logger LOG = org.geotools.util.logging.Logging.getLogger(ImportTools.class);
-    private static final Pattern NAME = Pattern.compile("[a-z][a-z0-9_]{0,62}");
+    // PostgreSQL cuts identifiers at 63 bytes and the store names the spatial index "spatial_<name>_geom": longer names would share an index name.
+    private static final int MAX_NAME = 63 - "spatial__geom".length();
+    private static final Pattern NAME = Pattern.compile("[a-z][a-z0-9_]{0," + (MAX_NAME - 1) + "}");
+    // Tables the stores keep for themselves: they never list them, and read keys from gt_pk_metadata.
+    private static final Pattern RESERVED = Pattern.compile("(geometry|geography|raster)_columns|raster_overviews|spatial_ref_sys.*|gt_pk_metadata");
     private static final String GEOJSON = "geojson";
     private static final String KEYWORDS = "keywords";
 
@@ -61,7 +65,7 @@ public class ImportTools {
                 return McpSchema.Tool.builder("gs_import_features", Schema.object()
                         .string(Keys.WORKSPACE, null, true)
                         .string(Keys.STORE, "Existing writable vector store", true)
-                        .string("name", "New table and layer name: a-z, 0-9, _, starts with a letter", true)
+                        .string("name", "New table and layer name: up to " + MAX_NAME + " of a-z, 0-9, _, a letter first", true)
                         .map(GEOJSON, "FeatureCollection in lon/lat; one geometry kind, every feature has a geometry, plain property values", true)
                         .string(Keys.TITLE, null, false)
                         .string(Keys.ABSTRACT, null, false)
@@ -72,8 +76,12 @@ public class ImportTools {
             public Object call(ToolContext ctx, Args args) throws Exception {
                 String name = args.string("name");
                 if (!NAME.matcher(name).matches()) {
-                    throw new ToolException("name must start with a-z and hold only a-z, 0-9 and _, at most 63 characters");
+                    throw new ToolException("name must start with a-z and hold only a-z, 0-9 and _, at most " + MAX_NAME + " characters");
                 }
+                if (RESERVED.matcher(name).matches()) throw new ToolException("name '" + name + "' is reserved by the store; pick another name");
+                checkText(args.string(Keys.TITLE, ""), Keys.TITLE);
+                checkText(args.string(Keys.ABSTRACT, ""), Keys.ABSTRACT);
+                List<String> keywords = keywords(args);
                 WorkspaceInfo ws = Lookups.workspace(catalog, args.string(Keys.WORKSPACE));
                 if (!(Lookups.store(catalog, ws.getName(), args.string(Keys.STORE)) instanceof DataStoreInfo store)) {
                     throw new ToolException("gs_import_features works on vector stores only");
@@ -82,10 +90,29 @@ public class ImportTools {
                 DataStore target = writable(store);
                 GeoJsonTable table = GeoJsonTable.parse(args.map(GEOJSON), ctx.settings().maxFeatures());
                 LayerTools.VectorRequest request = new LayerTools.VectorRequest(name, null, args.string(Keys.TITLE, null), null, false, null,
-                        args.string(Keys.ABSTRACT, null), args.strings(KEYWORDS));
+                        args.string(Keys.ABSTRACT, null), keywords);
                 return load(ctx, store, target, table, request);
             }
         };
+    }
+
+    private static List<String> keywords(Args args) {
+        List<String> keywords = args.strings(KEYWORDS);
+        for (int i = 0; i < keywords.size(); i++) {
+            String where = KEYWORDS + "[" + i + "]";
+            if (args.isNull(KEYWORDS, i) || keywords.get(i).isBlank()) throw new ToolException(where + " is empty");
+            if (keywords.get(i).indexOf('\\') >= 0) throw new ToolException(where + " holds a backslash");
+            checkText(keywords.get(i), where);
+        }
+        return keywords;
+    }
+
+    // The catalog is stored as XML 1.0, which cannot hold these characters.
+    private static void checkText(String text, String where) {
+        if (text.codePoints().anyMatch(c -> c < ' ' && c != '\t' && c != '\n' && c != '\r' || c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE
+                || c == 0xFFFE || c == 0xFFFF)) {
+            throw new ToolException(where + " holds a control character or broken text");
+        }
     }
 
     // DataStoreInfo.getDataStore applies the caller's workspace rules; ResourcePool.getDataStore returns the raw store and skips them.
@@ -106,11 +133,12 @@ public class ImportTools {
         String name = request.nativeName();
         SimpleFeatureType type = featureType(name, table);
         createTable(store, target, type);
+        List<CatalogInfo> added = new ArrayList<>();
         String step = "writing the features";
         try {
             insert(target, type, table);
             step = "publishing the layer";
-            Map<String, Object> out = layers.publishVector(ctx, store, request);
+            Map<String, Object> out = layers.publishVector(ctx, store, request, added);
             if (!Boolean.TRUE.equals(out.get(Keys.CREATED)) || out.containsKey("warnings")) {
                 throw new IllegalStateException("Incomplete layer: " + out.get("warnings"));
             }
@@ -118,7 +146,7 @@ public class ImportTools {
             out.put("columns", table.columns().stream().map(ImportTools::view).toList());
             return out;
         } catch (Exception e) {
-            throw undo(store, target, name, step, e);
+            throw undo(store, target, name, added, step, e);
         }
     }
 
@@ -138,7 +166,7 @@ public class ImportTools {
         return builder.buildFeatureType();
     }
 
-    // One at a time: a failed createSchema can leave a table behind, and only the absence checked just before tells whose table it is.
+    // One at a time, so that the second of two equal calls hears that the name is taken. Another process can still win the name after the check.
     private synchronized void createTable(DataStoreInfo store, DataStore target, SimpleFeatureType type) {
         String name = type.getTypeName();
         String ws = store.getWorkspace().getName();
@@ -152,8 +180,20 @@ public class ImportTools {
         try {
             target.createSchema(type);
         } catch (IOException | RuntimeException e) {
-            throw undo(store, target, name, "creating the table", e);
+            LOG.log(Level.WARNING, e, () -> "gs_import_features failed while creating the table " + name + " in " + label(store));
+            throw new ToolException("Import failed while creating the table; " + leftover(target, name));
         }
+    }
+
+    // A failed createSchema does not tell whose table is there now, this call's or that of another process, so the table stays.
+    private static String leftover(DataStore target, String name) {
+        try {
+            if (!Arrays.asList(target.getTypeNames()).contains(name)) return "nothing was kept";
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.WARNING, e, () -> "Cannot check for a table " + name);
+            return "a table '" + name + "' may be left; pick another name";
+        }
+        return "a table '" + name + "' is there now, from this or another import, and was not removed; pick another name";
     }
 
     private static boolean hasTable(DataStoreInfo store, DataStore target, String name) {
@@ -186,14 +226,13 @@ public class ImportTools {
         }
     }
 
-    private ToolException undo(DataStoreInfo store, DataStore target, String name, String step, Exception cause) {
+    /** Only for a table this call has created. */
+    private ToolException undo(DataStoreInfo store, DataStore target, String name, List<CatalogInfo> added, String step, Exception cause) {
         LOG.log(Level.WARNING, cause, () -> "gs_import_features failed while " + step + " " + name + " in " + label(store));
         String left = "nothing was kept";
         try {
-            for (FeatureTypeInfo ft : catalog.getFeatureTypesByDataStore(store)) {
-                if (name.equals(ft.getName())) removeLayers(ft);
-            }
-            if (Arrays.asList(target.getTypeNames()).contains(name)) target.removeSchema(name);
+            for (int i = added.size() - 1; i >= 0; i--) remove(added.get(i));
+            target.removeSchema(name);
         } catch (IOException | RuntimeException e) {
             LOG.log(Level.WARNING, e, () -> "Cannot remove " + name + " from " + label(store));
             left = "'" + name + "' could not be removed, ask an administrator to remove it";
@@ -201,9 +240,9 @@ public class ImportTools {
         return new ToolException("Import failed while " + step + "; " + left);
     }
 
-    private void removeLayers(FeatureTypeInfo ft) {
-        for (LayerInfo layer : catalog.getLayers(ft)) catalog.remove(layer);
-        catalog.remove(ft);
+    private void remove(CatalogInfo info) {
+        if (info instanceof LayerInfo layer) catalog.remove(layer);
+        else if (info instanceof ResourceInfo resource) catalog.remove(resource);
     }
 
     private static String label(DataStoreInfo store) {

@@ -60,6 +60,11 @@ public final class Args {
         return List.of(v.toString());
     }
 
+    /** Whether item {@code i} of a list is null: {@link #strings} gives it as the text "null". */
+    public boolean isNull(String key, int i) {
+        return raw.get(key) instanceof List<?> l && l.get(i) == null;
+    }
+
     public List<Double> numbers(String key) {
         Object v = raw.get(key);
         if (v == null) return List.of();

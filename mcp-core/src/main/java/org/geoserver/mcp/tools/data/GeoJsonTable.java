@@ -91,9 +91,17 @@ record GeoJsonTable(Class<? extends Geometry> geometryType, List<Column> columns
             if (value instanceof Number n && !Double.isFinite(n.doubleValue())) {
                 throw new ToolException(where + " property '" + columnName(String.valueOf(key)) + "' is a number out of range");
             }
+            if (value instanceof String s && !storable(s)) {
+                throw new ToolException(where + " property '" + columnName(String.valueOf(key)) + "' holds a NUL character or broken text");
+            }
             keys.add(String.valueOf(key));
         });
         return properties;
+    }
+
+    // PostgreSQL text holds neither NUL nor half of a surrogate pair.
+    private static boolean storable(String s) {
+        return s.codePoints().noneMatch(c -> c == 0 || c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE);
     }
 
     private static List<Column> columns(Set<String> keys, List<Map<?, ?>> properties) {

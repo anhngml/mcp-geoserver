@@ -210,4 +210,15 @@ class GeoJsonTableTest {
     void nullConvertsToNull() {
         assertNull(GeoJsonTable.convert(null, Long.class));
     }
+
+    @Test
+    void refusesTextAStoreCannotHold() {
+        for (String bad : List.of("\\u0000", "secret\\u0000", "\\ud800", "\\udc00x")) {
+            String geojson = collection(feature(POINT, "{\"ok\":\"\\ud83c\\udf0a\\n\\u0001\"}"), feature(POINT, "{\"Tên\":\"" + bad + "\"}"));
+            String message = assertThrows(ToolException.class, () -> GeoJsonTable.parse(read(geojson), 10)).getMessage();
+            assertTrue(message.startsWith("features[1] property 'ten' holds "), message);
+            assertFalse(message.contains("secret"), message);
+        }
+        assertEquals(1, GeoJsonTable.parse(read(collection(feature(POINT, "{\"ok\":\"\\ud83c\\udf0a\\n\\u0001\"}"))), 10).rows().size());
+    }
 }
