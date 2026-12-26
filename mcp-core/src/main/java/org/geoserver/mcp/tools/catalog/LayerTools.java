@@ -5,6 +5,7 @@ import org.geoserver.catalog.CoverageInfo;
 import org.geoserver.catalog.CoverageStoreInfo;
 import org.geoserver.catalog.DataStoreInfo;
 import org.geoserver.catalog.FeatureTypeInfo;
+import org.geoserver.catalog.Keyword;
 import org.geoserver.catalog.ProjectionPolicy;
 import org.geoserver.catalog.ResourceInfo;
 import org.geoserver.catalog.StoreInfo;
@@ -274,9 +275,14 @@ public class LayerTools {
         }
     }
 
-    record VectorRequest(String nativeName, String name, String title, String srs, boolean includeNonSpatial, VirtualTable view) {}
+    public record VectorRequest(String nativeName, String name, String title, String srs, boolean includeNonSpatial, VirtualTable view,
+            String description, List<String> keywords) {
+        VectorRequest(String nativeName, String name, String title, String srs, boolean includeNonSpatial, VirtualTable view) {
+            this(nativeName, name, title, srs, includeNonSpatial, view, null, List.of());
+        }
+    }
 
-    Map<String, Object> publishVector(ToolContext ctx, DataStoreInfo store, VectorRequest req) throws Exception {
+    public Map<String, Object> publishVector(ToolContext ctx, DataStoreInfo store, VectorRequest req) throws Exception {
         WorkspaceInfo ws = store.getWorkspace();
         String layerName = req.name() == null ? req.nativeName() : req.name();
         LayerInfo existing = catalog.getLayerByName(ws.getName() + ":" + layerName);
@@ -295,6 +301,8 @@ public class LayerTools {
             ft = newFeatureType(builder, store, req.nativeName(), req.includeNonSpatial(), req.view(), warnings);
             if (req.name() != null) ft.setName(req.name());
             if (req.title() != null) ft.setTitle(req.title());
+            if (req.description() != null) ft.setAbstract(req.description());
+            for (String keyword : req.keywords()) ft.getKeywords().add(new Keyword(keyword));
             setupSrsAndBounds(builder, ft, req.srs(), warnings);
         }
         LayerInfo layer = builder.buildLayer(ft);

@@ -9,6 +9,8 @@
 [![Security policy](https://img.shields.io/badge/security-policy-informational)](SECURITY.md)
 [![Dependabot](https://img.shields.io/badge/dependabot-enabled-025E8C?logo=dependabot)](.github/dependabot.yml)
 
+> This is a fork of [camptocamp/mcp-geoserver](https://github.com/camptocamp/mcp-geoserver). Difference from the original: one more tool, `gs_import_features`, which creates a new layer from GeoJSON. The releases and badges on this page are those of the original.
+
 An MCP (Model Context Protocol) server that runs inside GeoServer. Point Claude Code or any MCP client at `/geoserver/mcp` and administer the catalog from chat: publish layers, write styles or bring them over from QGIS, query features, look at rendered maps, seed tile caches.
 
 Works on vanilla GeoServer 3.0.x and GeoServer Cloud 3.0.x.
@@ -106,7 +108,7 @@ A disabled server answers HTTP 503 on `/mcp`. Callers without an allowed role ge
 
 - `readOnly`: only tools annotated read-only run; every other call answers an error naming the mode. Role setup is untouched.
 - `maxListResults` (default 100): any list in a tool result is cut to this length and the result gets `"truncated": {"<key>": <total>}`.
-- `maxFeatures` (default 10000): upper bound for `gs_query_features`, whatever the caller asks. A call returns 20 features unless it asks for more, and output stops at 40,000 characters.
+- `maxFeatures` (default 10000): upper bound for `gs_query_features`, whatever the caller asks, and for the features of one `gs_import_features` call. A query returns 20 features unless it asks for more, and output stops at 40,000 characters.
 
 All three are on the admin page and in the REST settings.
 
@@ -132,6 +134,7 @@ Discovery
 
 Write
 - `gs_create_workspace`, `gs_create_store`, `gs_publish_layer`, `gs_publish_layers` (bulk, up to 50), `gs_create_sql_view`, `gs_update_layer`, `gs_set_time_dimension` (vector attribute or ImageMosaic time, presentation, default value)
+- `gs_import_features` (GeoJSON into a new table of an existing writable store, published as a layer; needs write access to the workspace, never overwrites)
 - `gs_put_style`, `gs_generate_style` (categorized, equal interval, quantile or Jenks classes computed from the layer's data, colour ramps, optional default style; the SLD itself comes back only in verbose mode)
 - `gs_create_layer_group`, `gs_update_layer_group` (title, abstract, keywords, mode, add or remove members including nested groups, or replace the list)
 - `gs_delete`, `gs_reload`
