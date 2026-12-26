@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
@@ -35,6 +36,7 @@ import org.geoserver.catalog.AttributeTypeInfo;
 import org.geoserver.catalog.Catalog;
 import org.geoserver.catalog.CatalogInfo;
 import org.geoserver.catalog.DataStoreInfo;
+import org.geoserver.catalog.DimensionInfo;
 import org.geoserver.catalog.FeatureTypeInfo;
 import org.geoserver.catalog.Keyword;
 import org.geoserver.catalog.LayerGroupInfo;
@@ -57,6 +59,7 @@ import org.geotools.api.data.SimpleFeatureStore;
 import org.geotools.api.data.Transaction;
 import org.geotools.api.feature.simple.SimpleFeature;
 import org.geotools.api.feature.simple.SimpleFeatureType;
+import org.geoserver.catalog.impl.DimensionInfoImpl;
 import org.geotools.api.filter.Filter;
 import org.geotools.data.collection.ListFeatureCollection;
 import org.geotools.data.simple.SimpleFeatureIterator;
@@ -563,37 +566,157 @@ public class CopyToolsTest extends McpToolTestSupport {
     public void aSecondCopyKeepsAChosenListOfColumns() throws Exception {
         draft("chosen", 1);
         copy("chosen");
-        List<String> all = columns(TO);
+        List<String> all = columns("chosen", TO);
         List<String> less = all.stream().filter(c -> !c.equals("n")).toList();
-        choose(TO, less);
+        choose("chosen", TO, less);
         assertFalse(copy("chosen").get("created").asBoolean());
-        assertEquals(less, columns(TO));
+        assertEquals(less, columns("chosen", TO));
 
-        // A column that left the source leaves the list, which comes back when the copy fails.
-        choose(TO, all);
-        choose(FROM, less);
-        assertTrue(refused(failing(LayerInfo.class, true), "cite:chosen", TO, PUBLIC).endsWith("; nothing changed"));
-        assertEquals(all, columns(TO));
-        assertEquals(all.size(), getCatalog().getFeatureTypeByName(TO, "chosen").getAttributes().size());
-        assertFalse(copy("chosen").get("created").asBoolean());
-        assertEquals(less, columns(TO));
-        assertEquals(1, getCatalog().getFeatureTypeByName(TO, "chosen").getFeatureSource(null, null).getFeatures().size());
-
-        // An empty list would mean every column.
-        choose(FROM, all);
-        copy("chosen");
-        choose(TO, List.of("n"));
-        choose(FROM, less);
-        assertEquals("copy_failed: failed while publishing the layer; nothing changed", refused(getCatalog(), "cite:chosen", TO, PUBLIC));
-        assertEquals(List.of("n"), columns(TO));
+        choose("chosen", TO, all);
+        choose("chosen", FROM, less);
+        assertMismatch("chosen", "the chosen columns of the target layer use 'n', which the source no longer has");
+        choose("chosen", TO, List.of("n"));
+        choose("chosen", FROM, all);
+        assertMismatch("chosen", "the chosen columns of the target layer have no geometry");
+        assertEquals(List.of("n"), columns("chosen", TO));
     }
 
-    List<String> columns(String workspace) throws IOException {
-        return getCatalog().getFeatureTypeByName(workspace, "chosen").attributes().stream().map(AttributeTypeInfo::getName).toList();
+    /** Refused with nothing changed: same layer, settings and rows, no new table. */
+    void assertMismatch(String name, String why) throws Exception {
+        LayerInfo layer = getCatalog().getLayerByName("sf:" + name);
+        List<String> tables = tables(PUBLIC, name);
+        String before = layer.getResource().getNativeName() + layer.getResource().getMetadata() + ((FeatureTypeInfo) layer.getResource()).getAttributes();
+        assertEquals("schema_mismatch: " + why, refused(getCatalog(), "cite:" + name, TO, PUBLIC));
+        layer = getCatalog().getLayerByName("sf:" + name);
+        assertEquals(before, layer.getResource().getNativeName() + layer.getResource().getMetadata() + ((FeatureTypeInfo) layer.getResource()).getAttributes());
+        assertEquals(tables, tables(PUBLIC, name));
+        assertTrue(((FeatureTypeInfo) layer.getResource()).getFeatureSource(null, null).getFeatures().size() > 0);
     }
 
-    void choose(String workspace, List<String> names) throws IOException {
-        FeatureTypeInfo type = getCatalog().getFeatureTypeByName(workspace, "chosen");
+    @Test
+    public void aChosenColumnFollowsTheNewType() throws Exception {
+        draft("typed", 1);
+        copy("typed");
+        choose("typed", TO, columns("typed", TO));
+        bind("typed", FROM, String.class, null);
+        assertFalse(copy("typed").get("created").asBoolean());
+        assertEquals("[0]", values("sf:typed", "n").toString());
+        assertEquals(String.class, values("sf:typed", "n").get(0).getClass());
+
+        // The old list comes back when the copy fails later.
+        bind("typed", FROM, Long.class, null);
+        assertTrue(refused(failing(LayerInfo.class, true), "cite:typed", TO, PUBLIC).endsWith("; nothing changed"));
+        assertEquals(List.of("0"), values("sf:typed", "n"));
+        assertEquals(columns("typed", TO).size(), getCatalog().getFeatureTypeByName(TO, "typed").getAttributes().size());
+
+        // A type or an expression an administrator set cannot follow.
+        bind("typed", TO, Integer.class, null);
+        assertMismatch("typed", "the chosen columns of the target layer use 'n', whose type changed");
+        bind("typed", TO, String.class, "strConcat(n, 'x')");
+        assertMismatch("typed", "the chosen columns of the target layer use 'n', whose type changed");
+    }
+
+    void bind(String name, String workspace, Class<?> binding, String source) throws IOException {
+        choose(name, workspace, List.of("geom", "n"));
+        FeatureTypeInfo type = getCatalog().getFeatureTypeByName(workspace, name);
+        AttributeTypeInfo n = type.getAttributes().stream().filter(c -> c.getName().equals("n")).findFirst().orElseThrow();
+        n.setBinding(binding);
+        n.setSource(source);
+        getCatalog().save(type);
+    }
+
+    @Test
+    public void refusesWhenAFilterOrDimensionNoLongerFits() throws Exception {
+        draft("filtered", 1);
+        copy("filtered");
+        List<String> less = columns("filtered", FROM).stream().filter(c -> !c.equals("n")).toList();
+        FeatureTypeInfo type = getCatalog().getFeatureTypeByName(TO, "filtered");
+        type.setCqlFilter("n < 5");
+        getCatalog().save(type);
+        assertFalse(copy("filtered").get("created").asBoolean());
+        choose("filtered", FROM, less);
+        assertMismatch("filtered", "the filter of the target layer uses 'n', which the source no longer has");
+        bind("filtered", FROM, String.class, null);
+        assertMismatch("filtered", "the filter of the target layer uses 'n', whose type changed");
+        choose("filtered", FROM, less);
+        for (String key : List.of(ResourceInfo.TIME, ResourceInfo.ELEVATION)) {
+            for (boolean end : List.of(false, true)) {
+                DimensionInfoImpl dimension = new DimensionInfoImpl();
+                dimension.setEnabled(true);
+                dimension.setAttribute(end ? "geom" : "n");
+                dimension.setEndAttribute(end ? "n" : null);
+                type = getCatalog().getFeatureTypeByName(TO, "filtered");
+                type.setCqlFilter(null);
+                type.getMetadata().remove(ResourceInfo.TIME);
+                type.getMetadata().put(key, dimension);
+                getCatalog().save(type);
+                assertMismatch("filtered", "the " + key + " dimension of the target layer uses 'n', which the source no longer has");
+            }
+        }
+        type = getCatalog().getFeatureTypeByName(TO, "filtered");
+        type.getMetadata().get(ResourceInfo.ELEVATION, DimensionInfo.class).setEnabled(false);
+        getCatalog().save(type);
+        assertFalse(copy("filtered").get("created").asBoolean());
+    }
+
+    @Test
+    public void refusesToReplaceAnSqlView() throws Exception {
+        draft("queried", 1);
+        String table = copy("queried").get("nativeName").asText();
+        draft("asked", 1);
+        run(tool(new LayerTools(getCatalog()).tools(), "gs_create_sql_view"), Map.of("workspace", TO, "store", PUBLIC, "name", "asked", "geometry", "geom",
+                "sql", "select * from " + (POSTGIS == null ? "" : PUBLIC + ".") + "\"" + table + "\"", "geometryType", "Point", "srid", 4326));
+        assertMismatch("asked", "the target layer is an SQL view");
+    }
+
+    @Test
+    public void refusesASystemColumnBeforeAnyWork() throws Exception {
+        draft("systemic", 1);
+        run(tool(new LayerTools(getCatalog()).tools(), "gs_create_sql_view"), Map.of("workspace", FROM, "store", DRAFTS, "name", "system_view", "geometry", "geom",
+                "sql", "select n as \"xmin\", geom from " + (POSTGIS == null ? "" : DRAFTS + ".") + "systemic", "geometryType", "Point", "srid", 4326));
+        DataStoreInfo info = getCatalog().getDataStoreByName(TO, PUBLIC);
+        Object opened = getCatalog().getResourcePool().getDataStore(info);
+        assertEquals("bad_column: PostgreSQL keeps the column name 'xmin' for itself; rename the column in the source", refused(getCatalog(), "cite:system_view", TO, PUBLIC));
+        assertEquals(List.of(), tables(PUBLIC, "system_view"));
+        assertSame(opened, getCatalog().getResourcePool().getDataStore(info));
+    }
+
+    @Test
+    public void aFailureAfterTheOldTableIsGoneKeepsTheNewCopy() throws Exception {
+        draft("late", 2);
+        String old = copy("late").get("nativeName").asText();
+        Catalog catalog = broken(store -> doAnswer(call -> {
+            call.callRealMethod();
+            throw new StackOverflowError();
+        }).when(store).removeSchema(anyString()));
+        assertThrows(StackOverflowError.class, () -> copy(catalog, "late"));
+        String now = getCatalog().getFeatureTypeByName(TO, "late").getNativeName();
+        assertNotEquals(old, now);
+        assertEquals(List.of(now), tables(PUBLIC, "late"));
+        assertEquals(2, values("sf:late", "n").size());
+    }
+
+    @Test
+    public void aTableALayerStillNamesIsNotRemoved() throws Exception {
+        draft("pinned", 2);
+        copy("pinned");
+        Catalog catalog = failing(LayerInfo.class, false);
+        AtomicInteger saves = new AtomicInteger();
+        doAnswer(call -> {
+            if (saves.incrementAndGet() > 1) throw new IllegalStateException(SECRET);
+            return call.callRealMethod();
+        }).when(catalog).save(any(ResourceInfo.class));
+        assertTrue(refused(catalog, "cite:pinned", TO, PUBLIC).endsWith("ask an administrator to check the target layer"));
+        assertTrue(tables(PUBLIC, "pinned").contains(getCatalog().getFeatureTypeByName(TO, "pinned").getNativeName()));
+        assertEquals(2, values("sf:pinned", "n").size());
+    }
+
+    List<String> columns(String name, String workspace) throws IOException {
+        return getCatalog().getFeatureTypeByName(workspace, name).attributes().stream().map(AttributeTypeInfo::getName).toList();
+    }
+
+    void choose(String name, String workspace, List<String> names) throws IOException {
+        FeatureTypeInfo type = getCatalog().getFeatureTypeByName(workspace, name);
         type.getAttributes().clear();
         List<AttributeTypeInfo> all = getCatalog().getResourcePool().getAttributes(type);
         type.getAttributes().addAll(all.stream().filter(c -> names.contains(c.getName())).toList());
@@ -634,6 +757,11 @@ public class CopyToolsTest extends McpToolTestSupport {
             assertEquals(List.of("sf:tiled", "sf:tiled_group"), tiles.emptied);
             tiles.emptied.clear();
             assertEquals("copy_failed: failed while publishing the layer; nothing changed", refused(failing(LayerInfo.class, true), "cite:tiled", TO, PUBLIC));
+            assertEquals(List.of("sf:tiled", "sf:tiled_group"), tiles.emptied);
+            tiles.emptied.clear();
+            Catalog hidden = spy(getCatalog());  // the caller does not see the group
+            doReturn(List.of()).when(hidden).getLayerGroups();
+            copy(hidden, "tiled");
             assertEquals(List.of("sf:tiled", "sf:tiled_group"), tiles.emptied);
             draft("broken", 1);
             copy("broken");
@@ -832,6 +960,8 @@ public class CopyToolsTest extends McpToolTestSupport {
     @Test
     public void aFailedTableDoesNotBlockTheStore() throws Exception {
         draft("after", 2);
+        DataStoreInfo info = getCatalog().getDataStoreByName(TO, PUBLIC);
+        Object opened = getCatalog().getResourcePool().getDataStore(info);
         Catalog catalog = broken(store -> doAnswer(call -> {
             SimpleFeatureTypeBuilder b = new SimpleFeatureTypeBuilder();
             b.init(call.getArgument(0));
@@ -843,6 +973,7 @@ public class CopyToolsTest extends McpToolTestSupport {
         String said = refused(catalog, "cite:after", TO, PUBLIC);
         assertTrue(said, said.startsWith("copy_failed: failed while creating the table"));
         assertEquals(List.of(), tables(PUBLIC, "after"));
+        assertSame(opened, getCatalog().getResourcePool().getDataStore(info));
         assertEquals(2, copy("after").get("features").asInt());
     }
 

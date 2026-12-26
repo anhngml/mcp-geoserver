@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.sql.Types;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -19,6 +20,7 @@ import org.geoserver.catalog.AttributeTypeInfo;
 import org.geoserver.catalog.Catalog;
 import org.geoserver.catalog.CatalogBuilder;
 import org.geoserver.catalog.DataStoreInfo;
+import org.geoserver.catalog.DimensionInfo;
 import org.geoserver.catalog.FeatureTypeInfo;
 import org.geoserver.catalog.LayerGroupHelper;
 import org.geoserver.catalog.LayerGroupInfo;
@@ -48,6 +50,8 @@ import org.geotools.api.feature.simple.SimpleFeature;
 import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.geotools.api.feature.type.AttributeDescriptor;
 import org.geotools.api.feature.type.GeometryDescriptor;
+import org.geotools.api.filter.expression.Expression;
+import org.geotools.api.filter.expression.PropertyName;
 import org.geotools.data.DefaultTransaction;
 import org.geotools.data.simple.SimpleFeatureIterator;
 import org.geotools.feature.NameImpl;
@@ -55,8 +59,10 @@ import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
 import org.geotools.data.DataUtilities;
 import org.geotools.filter.text.cql2.CQLException;
 import org.geotools.filter.text.ecql.ECQL;
+import org.geotools.jdbc.JDBCDataStore;
 import org.geotools.jdbc.VirtualTable;
 import org.geotools.util.factory.Hints;
+import org.locationtech.jts.geom.Geometry;
 import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 
 public class CopyTools {
@@ -66,6 +72,8 @@ public class CopyTools {
     private static final String NOT_VECTOR = "not_vector: ";
     private static final String NOT_WRITABLE = "not_writable: ";
     private static final String NAME_TAKEN = "name_taken: ";
+    private static final String BAD_COLUMN = "bad_column: ";
+    private static final String SCHEMA_MISMATCH = "schema_mismatch: ";
     private static final String COPY_FAILED = "copy_failed: ";
     // With 13 digits of time, "spatial_<table>" stays within the 63 bytes PostgreSQL keeps of an index name, so two copies never share one.
     private static final int MAX_STEM = 40;
@@ -77,6 +85,8 @@ public class CopyTools {
     // The types a database gives and takes back alike. A type it cannot write, such as uuid, breaks the table or every insert.
     private static final Set<Class<?>> PLAIN_TYPES = Set.of(String.class, Integer.class, Long.class, Short.class, Double.class, Float.class, BigDecimal.class,
             Boolean.class, java.util.Date.class, java.sql.Date.class, java.sql.Time.class, java.sql.Timestamp.class, byte[].class);
+    // PostgreSQL has these columns in every table and refuses a table that names one.
+    private static final Set<String> SYSTEM_COLUMNS = Set.of("tableoid", "xmin", "cmin", "xmax", "cmax", "ctid");
     static long lastStamp;
 
     private final Catalog catalog;
@@ -123,6 +133,10 @@ public class CopyTools {
 
         void add(Step step) {
             steps.push(step);
+        }
+
+        void clear() {
+            steps.clear();
         }
 
         boolean run() {
@@ -175,32 +189,40 @@ public class CopyTools {
         try {
             SimpleFeatureType type = tableType(from, data.getSchema(), Arrays.asList(target.getTypeNames()));
             String table = type.getTypeName();
-            undo.add(() -> dropTable(target, table));
+            undo.add(() -> {
+                if (isUsed(table)) throw new IOException("a layer still names the table " + table);
+                dropTable(target, table);
+            });
             target.createSchema(type);
+            List<AttributeTypeInfo> columns = old == null ? List.of() : fit((FeatureTypeInfo) old.getResource(), target, target.getSchema(table));
             step = "copying the features";
             long features = insert(data, target, type);
             step = "publishing the layer";
             LayerInfo copy = describe(from, store, table);
             copyStyle(from, copy, store.getWorkspace(), undo);
             List<String> warnings = new ArrayList<>();
+            String replaced = null;
             if (old == null) {
                 publish(copy, undo);
             } else {
-                String replaced = ownTable((FeatureTypeInfo) old.getResource());
-                replace(old, copy, type, undo);
+                replaced = ownTable((FeatureTypeInfo) old.getResource());
+                replace(old, copy, columns, undo);
                 copy = old;
                 emptyTiles(old, warnings);
-                if (replaced != null) dropReplaced(replaced, target, warnings);
             }
-            Map<String, Object> out = Views.published(copy, old == null, warnings);
+            Map<String, Object> out = Views.published(copy, old == null, List.of());
+            // From here on the new copy stays: the steps back lead to a table that may be gone.
+            undo.clear();
+            if (replaced != null) dropReplaced(replaced, target, warnings);
+            if (!warnings.isEmpty()) out.put("warnings", warnings);
             out.put("features", features);
             return out;
         } catch (IOException | RuntimeException e) {
             String failed = step;
             LOG.log(Level.WARNING, e, () -> "gs_copy_layer failed while " + failed + " for " + from.prefixedName());
+            if (failed.equals(CREATING)) forgetOtherType(store);
             boolean clean = undo.run();
-            // A JDBC store can keep a wrong map of column types after a table it could not make, and then fails for every later table.
-            if (failed.equals(CREATING)) catalog.getResourcePool().clear(store);
+            if (clean && e instanceof ToolException refused) throw refused;
             String left = clean ? "nothing changed" : "not everything could be undone, ask an administrator to check the target layer";
             throw new ToolException(COPY_FAILED + "failed while " + failed + "; " + left);
         } catch (Error e) {
@@ -255,6 +277,9 @@ public class CopyTools {
         builder.setName(table);
         for (AttributeDescriptor d : schema.getAttributeDescriptors()) {
             Class<?> binding = d.getType().getBinding();
+            if (SYSTEM_COLUMNS.contains(d.getLocalName())) {
+                throw new ToolException(BAD_COLUMN + "PostgreSQL keeps the column name '" + d.getLocalName() + "' for itself; rename the column in the source");
+            }
             if (d instanceof GeometryDescriptor g) {
                 Object dimension = g.getUserData().get(Hints.COORDINATE_DIMENSION);
                 if (dimension != null) builder.userData(Hints.COORDINATE_DIMENSION, dimension);
@@ -266,6 +291,18 @@ public class CopyTools {
         }
         builder.setDefaultGeometry(schema.getGeometryDescriptor().getLocalName());
         return builder.buildFeatureType();
+    }
+
+    /**
+     * A JDBC store remembers the database's name for each kind of type. When it once needed one for a type it does not know, it takes that name for geometry
+     * too, and every later table fails. Forgetting the name repairs the store without closing it for its readers.
+     */
+    private void forgetOtherType(DataStoreInfo store) {
+        try {
+            if (catalog.getResourcePool().getDataStore(store) instanceof JDBCDataStore jdbc) jdbc.getDBsqlTypesCache().remove(Types.OTHER);
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.WARNING, "gs_copy_layer cannot check the target store", e);
+        }
     }
 
     static Class<?> columnType(Class<?> type) {
@@ -416,7 +453,7 @@ public class CopyTools {
     }
 
     // In place: removing a layer also removes its access rules, and leaves a moment without the layer.
-    private void replace(LayerInfo old, LayerInfo copy, SimpleFeatureType table, Undo undo) {
+    private void replace(LayerInfo old, LayerInfo copy, List<AttributeTypeInfo> columns, Undo undo) {
         FeatureTypeInfo type = (FeatureTypeInfo) old.getResource();
         FeatureTypeInfo typeBefore = catalog.getFactory().createFeatureType();
         assign(typeBefore, type);
@@ -431,7 +468,8 @@ public class CopyTools {
             now.getAttributes().addAll(columnsBefore);
             catalog.save(now);
         });
-        keepColumns(type, table);
+        type.getAttributes().clear();
+        type.getAttributes().addAll(columns);
         assign(type, (FeatureTypeInfo) copy.getResource());
         catalog.save(type);
         undo.add(() -> {
@@ -443,18 +481,66 @@ public class CopyTools {
         catalog.save(old);
     }
 
-    // The columns an administrator chose to show. One that left the source must go, the catalog refuses it; an empty list would show every column.
-    private static void keepColumns(FeatureTypeInfo type, SimpleFeatureType table) {
-        if (type.getAttributes().isEmpty()) return;
-        type.getAttributes().removeIf(column -> {
-            try {
-                String source = column.getSource() == null ? "\"" + column.getName() + "\"" : column.getSource();
-                return Arrays.stream(DataUtilities.attributeNames(ECQL.toExpression(source))).anyMatch(name -> table.getDescriptor(name) == null);
-            } catch (CQLException e) {
-                throw new IllegalStateException(e);
+    /**
+     * The chosen columns of the target layer with the types of the new table, or an empty list for all columns. Refuses when a setting of the layer does not
+     * fit the new table: a layer that hides rows or columns must not show other ones, or none, after a copy.
+     */
+    private List<AttributeTypeInfo> fit(FeatureTypeInfo type, DataStore target, SimpleFeatureType now) throws IOException {
+        if (type.getMetadata().containsKey(FeatureTypeInfo.JDBC_VIRTUAL_TABLE)) throw new ToolException(SCHEMA_MISMATCH + "the target layer is an SQL view");
+        // Without the old table nothing says which types the settings were made for: only missing columns are found.
+        List<String> tables = Arrays.asList(target.getTypeNames());
+        SimpleFeatureType before = tables.contains(type.getNativeName()) ? target.getSchema(type.getNativeName()) : null;
+        try {
+            if (type.getCqlFilter() != null && !type.getCqlFilter().isBlank()) {
+                for (String name : DataUtilities.attributeNames(ECQL.toFilter(type.getCqlFilter()))) unchanged("the filter of the target layer uses", name, before, now);
             }
-        });
-        if (type.getAttributes().isEmpty()) throw new IllegalStateException("none of the columns chosen for " + type.prefixedName() + " is left");
+            for (String key : List.of(ResourceInfo.TIME, ResourceInfo.ELEVATION)) {
+                DimensionInfo dimension = type.getMetadata().get(key, DimensionInfo.class);
+                if (dimension == null || !dimension.isEnabled()) continue;
+                for (String name : Arrays.asList(dimension.getAttribute(), dimension.getEndAttribute())) {
+                    if (name != null && !name.isEmpty()) unchanged("the " + key + " dimension of the target layer uses", name, before, now);
+                }
+            }
+            List<AttributeTypeInfo> columns = new ArrayList<>();
+            for (AttributeTypeInfo column : type.getAttributes()) columns.add(fit(column, before, now));
+            if (!columns.isEmpty() && columns.stream().noneMatch(c -> c.getBinding() != null && Geometry.class.isAssignableFrom(c.getBinding()))) {
+                throw new ToolException(SCHEMA_MISMATCH + "the chosen columns of the target layer have no geometry");
+            }
+            return columns;
+        } catch (CQLException e) {
+            throw new IOException(e);
+        }
+    }
+
+    private AttributeTypeInfo fit(AttributeTypeInfo column, SimpleFeatureType before, SimpleFeatureType now) throws CQLException {
+        String what = "the chosen columns of the target layer use";
+        Expression source = ECQL.toExpression(column.getSource());
+        AttributeDescriptor was = before != null && source instanceof PropertyName name ? before.getDescriptor(name.getPropertyName()) : null;
+        AttributeDescriptor is = source instanceof PropertyName name ? now.getDescriptor(name.getPropertyName()) : null;
+        boolean plain = is != null && (column.getBinding() == null || was == null || column.getBinding() == was.getType().getBinding())
+                && column.getRange() == null && (column.getOptions() == null || column.getOptions().isEmpty());
+        if (!plain) for (String name : DataUtilities.attributeNames(source)) unchanged(what, name, before, now);
+        AttributeTypeInfo copy = catalog.getFactory().createAttribute();
+        copy.setName(column.getName());
+        copy.setMinOccurs(column.getMinOccurs());
+        copy.setMaxOccurs(column.getMaxOccurs());
+        copy.setNillable(column.isNillable());
+        copy.setLength(column.getLength());
+        copy.setRange(column.getRange());
+        copy.setOptions(column.getOptions());
+        copy.setDescription(column.getDescription());
+        copy.setSource(column.getRawSource());
+        copy.getMetadata().putAll(column.getMetadata());
+        copy.setFeatureType(column.getFeatureType());
+        copy.setBinding(plain ? is.getType().getBinding() : column.getBinding());
+        return copy;
+    }
+
+    private static void unchanged(String what, String name, SimpleFeatureType before, SimpleFeatureType now) {
+        AttributeDescriptor is = now.getDescriptor(name);
+        AttributeDescriptor was = before == null ? null : before.getDescriptor(name);
+        if (is == null) throw new ToolException(SCHEMA_MISMATCH + what + " '" + name + "', which the source no longer has");
+        if (was != null && was.getType().getBinding() != is.getType().getBinding()) throw new ToolException(SCHEMA_MISMATCH + what + " '" + name + "', whose type changed");
     }
 
     /** What a copy sets on a feature type; everything else an administrator set on the target stays. */
