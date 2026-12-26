@@ -460,6 +460,23 @@ public class CopyToolsTest extends McpToolTestSupport {
     }
 
     @Test
+    public void aGroupKeepsItsMember() throws Exception {
+        draft("member", 1);
+        String table = copy("member").get("nativeName").asText();
+        LayerGroupInfo group = getCatalog().getFactory().createLayerGroup();
+        group.setName("holder");
+        group.setWorkspace(getCatalog().getWorkspaceByName(TO));
+        group.getLayers().add(getCatalog().getLayerByName("sf:member"));
+        group.getStyles().add(null);
+        group.setBounds(new ReferencedEnvelope(0, 1, 0, 1, CRS.decode("EPSG:4326")));
+        getCatalog().add(group);
+        assertEquals("copy_failed: failed while publishing the layer; nothing changed", refused(getCatalog(), "cite:member", TO, PUBLIC));
+        assertEquals(List.of(table), tables(PUBLIC, "member"));
+        assertEquals(1, values("sf:member", "n").size());
+        assertEquals("sf:member", getCatalog().getLayerGroupByName(getCatalog().getWorkspaceByName(TO), "holder").getLayers().get(0).prefixedName());
+    }
+
+    @Test
     public void storeErrorsStayPrivate() throws Exception {
         draft("private", 1);
         DataStoreInfo info = spy(getCatalog().getDataStoreByName(TO, PUBLIC));
