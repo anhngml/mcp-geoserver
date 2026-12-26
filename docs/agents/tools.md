@@ -34,6 +34,14 @@ Write
   - The store must be writable for the caller: a user needs a `<workspace>.*.w` data rule.
   - 1 to `maxFeatures` features, at most 50 properties, plain values only. Lon/lat EPSG:4326; heights are dropped. One geometry kind per call, single and multi become multi; a feature without geometry is refused.
   - Column types: Boolean, Long, Double, else String; dates stay text. Column names lose accents, become `[a-z0-9_]`, and get `_2`, `_3` when taken or reserved (`fid`, `geom`, PostgreSQL system columns such as `xmin`).
+- `gs_copy_layer(layer, workspace, store)`: copies the vector layer `layer` (`workspace:name`) with its data into a new table of an existing vector store and publishes it there under the same name; returns the publish summary plus `features`, `created: false` when it replaced a layer
+  - The caller must be able to read the source layer and needs a `<workspace>.*.w` data rule on the target workspace. Rows and columns are those the source layer shows to the caller.
+  - Kept: title, abstract, keywords, attribution, SRS, default style, additional global styles. A default style of a workspace becomes `published_<layer>` in the target workspace; image files it refers to are not copied. Not kept: additional styles of a workspace, time dimension, other metadata.
+  - The table is `<first 40 characters of the name>_<UTC time in ms since 1970>`, with characters other than ASCII letters, digits and `_` replaced by `_`.
+  - An existing layer of that name is replaced only when it belongs to the target store and the caller may write to it. Its table is dropped only when this tool made it and no other layer shows it; a table that cannot be dropped is named in `warnings`.
+  - Order: new table, features in one transaction, style, old layer out, new layer in, old table dropped. A failure before the last step brings back the old layer and style and removes the new table. Between old layer out and new layer in, the layer is missing for a moment.
+  - Calls run one after another in one GeoServer process.
+  - Every refusal starts with a code: `not_found` (layer, workspace or store), `not_vector`, `not_writable`, `name_taken`, `copy_failed`.
 - `gs_update_layer(name, title?, abstract?, defaultStyle?, styles[]?, enabled?, advertised?)`
 - `gs_set_time_dimension(name, enabled?, attribute?, endAttribute?, presentation?, resolution?, defaultValue?, referenceValue?, nearestMatch?)`: vector layers need `attribute`; DISCRETE_INTERVAL needs `resolution` in ms
 - `gs_put_style(name, workspace?, body, format?)`: format `sld` by default, `css`, `ysld`, `mbstyle` with their extension

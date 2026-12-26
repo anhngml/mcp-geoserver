@@ -9,7 +9,7 @@
 [![Security policy](https://img.shields.io/badge/security-policy-informational)](SECURITY.md)
 [![Dependabot](https://img.shields.io/badge/dependabot-enabled-025E8C?logo=dependabot)](.github/dependabot.yml)
 
-> This is a fork of [camptocamp/mcp-geoserver](https://github.com/camptocamp/mcp-geoserver). Difference from the original: one more tool, `gs_import_features`, which creates a new layer from GeoJSON. The releases and badges on this page are those of the original.
+> This is a fork of [camptocamp/mcp-geoserver](https://github.com/camptocamp/mcp-geoserver). Difference from the original: two more tools, `gs_import_features`, which creates a new layer from GeoJSON, and `gs_copy_layer`, which copies a vector layer with its data to another workspace. The releases and badges on this page are those of the original.
 
 An MCP (Model Context Protocol) server that runs inside GeoServer. Point Claude Code or any MCP client at `/geoserver/mcp` and administer the catalog from chat: publish layers, write styles or bring them over from QGIS, query features, look at rendered maps, seed tile caches.
 
@@ -135,6 +135,7 @@ Discovery
 Write
 - `gs_create_workspace`, `gs_create_store`, `gs_publish_layer`, `gs_publish_layers` (bulk, up to 50), `gs_create_sql_view`, `gs_update_layer`, `gs_set_time_dimension` (vector attribute or ImageMosaic time, presentation, default value)
 - `gs_import_features` (GeoJSON into a new table of an existing writable store, published as a layer; needs write access to the workspace, never overwrites). The name has at most 50 characters, so that PostgreSQL does not cut the name of the spatial index, and names the stores keep for themselves, such as `geometry_columns`, are refused
+- `gs_copy_layer` (a vector layer with its data, texts and style into a writable store of another workspace, under the same name; later changes to the source do not reach the copy). A second copy replaces the first one; a layer of that name in another store is never replaced
 - `gs_put_style`, `gs_generate_style` (categorized, equal interval, quantile or Jenks classes computed from the layer's data, colour ramps, optional default style; the SLD itself comes back only in verbose mode)
 - `gs_create_layer_group`, `gs_update_layer_group` (title, abstract, keywords, mode, add or remove members including nested groups, or replace the list)
 - `gs_delete`, `gs_reload`
