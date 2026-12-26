@@ -1,10 +1,12 @@
 package org.geoserver.mcp.tools.catalog;
 
 import org.geoserver.catalog.CatalogBuilder;
+import org.geoserver.catalog.CatalogInfo;
 import org.geoserver.catalog.CoverageInfo;
 import org.geoserver.catalog.CoverageStoreInfo;
 import org.geoserver.catalog.DataStoreInfo;
 import org.geoserver.catalog.FeatureTypeInfo;
+import org.geoserver.catalog.Keyword;
 import org.geoserver.catalog.ProjectionPolicy;
 import org.geoserver.catalog.ResourceInfo;
 import org.geoserver.catalog.StoreInfo;
@@ -274,9 +276,19 @@ public class LayerTools {
         }
     }
 
-    record VectorRequest(String nativeName, String name, String title, String srs, boolean includeNonSpatial, VirtualTable view) {}
+    public record VectorRequest(String nativeName, String name, String title, String srs, boolean includeNonSpatial, VirtualTable view,
+            String description, List<String> keywords) {
+        VectorRequest(String nativeName, String name, String title, String srs, boolean includeNonSpatial, VirtualTable view) {
+            this(nativeName, name, title, srs, includeNonSpatial, view, null, List.of());
+        }
+    }
 
     Map<String, Object> publishVector(ToolContext ctx, DataStoreInfo store, VectorRequest req) throws Exception {
+        return publishVector(ctx, store, req, new ArrayList<>());
+    }
+
+    /** Puts each object it adds to the catalog into {@code added}, in order: a caller who may not read a new layer cannot look it up. */
+    public Map<String, Object> publishVector(ToolContext ctx, DataStoreInfo store, VectorRequest req, List<CatalogInfo> added) throws Exception {
         WorkspaceInfo ws = store.getWorkspace();
         String layerName = req.name() == null ? req.nativeName() : req.name();
         LayerInfo existing = catalog.getLayerByName(ws.getName() + ":" + layerName);
@@ -295,14 +307,23 @@ public class LayerTools {
             ft = newFeatureType(builder, store, req.nativeName(), req.includeNonSpatial(), req.view(), warnings);
             if (req.name() != null) ft.setName(req.name());
             if (req.title() != null) ft.setTitle(req.title());
+            if (req.description() != null) ft.setAbstract(req.description());
+            for (String keyword : req.keywords()) ft.getKeywords().add(new Keyword(keyword));
             setupSrsAndBounds(builder, ft, req.srs(), warnings);
         }
         LayerInfo layer = builder.buildLayer(ft);
-        if (!reused) catalog.add(ft);
+        if (!reused) {
+            catalog.add(ft);
+            added.add(ft);
+        }
         try {
             catalog.add(layer);
+            added.add(layer);
         } catch (RuntimeException e) {
-            if (!reused) catalog.remove(ft);
+            if (!reused) {
+                catalog.remove(ft);
+                added.remove(ft);
+            }
             throw e;
         }
         return Views.published(catalog.getLayerByName(ws.getName() + ":" + layerName), true, warnings);

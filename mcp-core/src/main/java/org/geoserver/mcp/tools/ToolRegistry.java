@@ -16,6 +16,7 @@ import org.geoserver.mcp.tools.catalog.StyleGeneratorTools;
 import org.geoserver.mcp.tools.catalog.StyleTools;
 import org.geoserver.mcp.tools.catalog.WorkspaceTools;
 import org.geoserver.mcp.tools.data.DataTools;
+import org.geoserver.mcp.tools.data.ImportTools;
 import org.geoserver.mcp.tools.discovery.DiscoveryTools;
 import org.geoserver.mcp.tools.gwc.GwcTools;
 
@@ -25,16 +26,18 @@ public final class ToolRegistry {
     public static List<GsTool> all(Catalog catalog, GeoServer geoServer, GeoServerHttpClient http, ObjectMapper json) {
         List<GsTool> all = new ArrayList<>();
         DataTools data = new DataTools(catalog, http);
+        LayerTools layers = new LayerTools(catalog, data::renderSummary);
         all.addAll(new AdminTools(catalog, geoServer).tools());
         all.addAll(new WorkspaceTools(catalog).tools());
         all.addAll(new StoreTools(catalog, data::renderSummary).tools());
-        all.addAll(new LayerTools(catalog, data::renderSummary).tools());
+        all.addAll(layers.tools());
         all.addAll(new DimensionTools(catalog).tools());
         all.addAll(new StyleTools(catalog).tools());
         all.addAll(new StyleGeneratorTools(catalog, data::renderSummary).tools());
         all.addAll(new LayerGroupTools(catalog).tools());
         all.addAll(new DiscoveryTools().tools());
         all.addAll(data.tools());
+        all.addAll(new ImportTools(catalog, layers).tools());
         all.addAll(new GwcTools(http, json).tools());
         return List.copyOf(all);
     }
