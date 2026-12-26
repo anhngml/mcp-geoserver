@@ -15,6 +15,7 @@ import org.geoserver.mcp.tools.catalog.StoreTools;
 import org.geoserver.mcp.tools.catalog.StyleGeneratorTools;
 import org.geoserver.mcp.tools.catalog.StyleTools;
 import org.geoserver.mcp.tools.catalog.WorkspaceTools;
+import org.geoserver.mcp.tools.data.CopyTools;
 import org.geoserver.mcp.tools.data.DataTools;
 import org.geoserver.mcp.tools.data.ImportTools;
 import org.geoserver.mcp.tools.discovery.DiscoveryTools;
@@ -38,6 +39,7 @@ public final class ToolRegistry {
         all.addAll(new DiscoveryTools().tools());
         all.addAll(data.tools());
         all.addAll(new ImportTools(catalog, layers).tools());
+        all.addAll(new CopyTools(catalog).tools());
         all.addAll(new GwcTools(http, json).tools());
         return List.copyOf(all);
     }

@@ -29,7 +29,7 @@ public class ToolRegistryTest extends McpToolTestSupport {
             assertTrue(t.definition().name(), names.add(t.definition().name()));
             assertTrue(t.definition().name(), t.definition().description() != null && !t.definition().description().isBlank());
         }
-        assertEquals(38, all.size());
+        assertEquals(39, all.size());
     }
 
     @Test
@@ -50,5 +50,7 @@ public class ToolRegistryTest extends McpToolTestSupport {
         assertFalse(ToolHints.of("gs_create_store").destructiveHint());
         assertFalse(ToolHints.of("gs_import_features").destructiveHint());
         assertFalse(ToolHints.of("gs_import_features").readOnlyHint());
+        assertTrue(ToolHints.of("gs_copy_layer").destructiveHint());
+        assertFalse(ToolHints.of("gs_copy_layer").readOnlyHint());
     }
 }
