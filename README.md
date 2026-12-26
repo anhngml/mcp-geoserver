@@ -135,7 +135,7 @@ Discovery
 Write
 - `gs_create_workspace`, `gs_create_store`, `gs_publish_layer`, `gs_publish_layers` (bulk, up to 50), `gs_create_sql_view`, `gs_update_layer`, `gs_set_time_dimension` (vector attribute or ImageMosaic time, presentation, default value)
 - `gs_import_features` (GeoJSON into a new table of an existing writable store, published as a layer; needs write access to the workspace, never overwrites). The name has at most 50 characters, so that PostgreSQL does not cut the name of the spatial index, and names the stores keep for themselves, such as `geometry_columns`, are refused
-- `gs_copy_layer` (a vector layer with its data, texts and style into a writable store of another workspace, under the same name; later changes to the source do not reach the copy). A second copy replaces the first one; a layer of that name in another store is never replaced
+- `gs_copy_layer` (a vector layer with its data, texts and style into a writable store of another workspace, under the same name; later changes to the source do not reach the copy). A second copy changes the first one in place, so its access rules and layer groups stay, and empties its cached tiles. Only tables and styles this tool made are ever removed or overwritten; a layer of that name in another store is never replaced
 - `gs_put_style`, `gs_generate_style` (categorized, equal interval, quantile or Jenks classes computed from the layer's data, colour ramps, optional default style; the SLD itself comes back only in verbose mode)
 - `gs_create_layer_group`, `gs_update_layer_group` (title, abstract, keywords, mode, add or remove members including nested groups, or replace the list)
 - `gs_delete`, `gs_reload`

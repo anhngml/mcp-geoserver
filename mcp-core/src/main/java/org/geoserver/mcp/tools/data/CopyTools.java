@@ -4,26 +4,30 @@ import io.modelcontextprotocol.spec.McpSchema;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Method;
+import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.regex.Pattern;
+import org.geoserver.catalog.AttributeTypeInfo;
 import org.geoserver.catalog.Catalog;
 import org.geoserver.catalog.CatalogBuilder;
 import org.geoserver.catalog.DataStoreInfo;
 import org.geoserver.catalog.FeatureTypeInfo;
+import org.geoserver.catalog.LayerGroupHelper;
+import org.geoserver.catalog.LayerGroupInfo;
 import org.geoserver.catalog.LayerInfo;
 import org.geoserver.catalog.ProjectionPolicy;
 import org.geoserver.catalog.ResourceInfo;
 import org.geoserver.catalog.StoreInfo;
 import org.geoserver.catalog.StyleInfo;
 import org.geoserver.catalog.WorkspaceInfo;
-import org.geoserver.catalog.impl.ModificationProxy;
 import org.geoserver.config.GeoServerDataDirectory;
 import org.geoserver.mcp.tool.Args;
 import org.geoserver.mcp.tool.GsTool;
@@ -32,6 +36,7 @@ import org.geoserver.mcp.tool.Schema;
 import org.geoserver.mcp.tool.ToolContext;
 import org.geoserver.mcp.tool.ToolException;
 import org.geoserver.mcp.tools.catalog.Views;
+import org.geoserver.platform.GeoServerExtensions;
 import org.geoserver.platform.resource.Resource;
 import org.geoserver.security.decorators.ReadOnlyDataStore;
 import org.geoserver.security.decorators.SecuredLayerInfo;
@@ -47,7 +52,12 @@ import org.geotools.data.DefaultTransaction;
 import org.geotools.data.simple.SimpleFeatureIterator;
 import org.geotools.feature.NameImpl;
 import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
+import org.geotools.data.DataUtilities;
+import org.geotools.filter.text.cql2.CQLException;
+import org.geotools.filter.text.ecql.ECQL;
+import org.geotools.jdbc.VirtualTable;
 import org.geotools.util.factory.Hints;
+import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 
 public class CopyTools {
     static final String STYLE_PREFIX = "published_";
@@ -59,9 +69,15 @@ public class CopyTools {
     private static final String COPY_FAILED = "copy_failed: ";
     // With 13 digits of time, "spatial_<table>" stays within the 63 bytes PostgreSQL keeps of an index name, so two copies never share one.
     private static final int MAX_STEM = 40;
-    private static final Pattern STAMP = Pattern.compile("_\\d{13}");
+    private static final String CREATING = "creating the table";
     private static final Object ONE_AT_A_TIME = new Object();
-    private static long lastStamp;
+    // The marks of what this tool made: on a layer the table, on a style the layer. Nothing without its mark is changed or removed.
+    private static final String TABLE_MARK = "gs_copy_layer.table";
+    private static final String STYLE_MARK = "gs_copy_layer.layer";
+    // The types a database gives and takes back alike. A type it cannot write, such as uuid, breaks the table or every insert.
+    private static final Set<Class<?>> PLAIN_TYPES = Set.of(String.class, Integer.class, Long.class, Short.class, Double.class, Float.class, BigDecimal.class,
+            Boolean.class, java.util.Date.class, java.sql.Date.class, java.sql.Time.class, java.sql.Timestamp.class, byte[].class);
+    static long lastStamp;
 
     private final Catalog catalog;
 
@@ -98,7 +114,10 @@ public class CopyTools {
         void run() throws IOException;
     }
 
-    /** What to do, last first, to bring back the state before the call. */
+    /**
+     * What to do, last first, to bring back the state before the call. A step is added before the work it undoes, which may fail halfway, so it looks at
+     * what is there.
+     */
     private static final class Undo {
         private final Deque<Step> steps = new ArrayDeque<>();
 
@@ -111,7 +130,7 @@ public class CopyTools {
             while (!steps.isEmpty()) {
                 try {
                     steps.pop().run();
-                } catch (IOException | RuntimeException e) {
+                } catch (IOException | RuntimeException | Error e) {
                     LOG.log(Level.SEVERE, "gs_copy_layer could not undo a step", e);
                     clean = false;
                 }
@@ -149,11 +168,12 @@ public class CopyTools {
     private Map<String, Object> copy(LayerInfo from, DataStoreInfo store) {
         DataStore target = writable(store);
         LayerInfo old = replaceable(from, store);
+        checkStyle(from, store.getWorkspace());
         SimpleFeatureSource data = data((FeatureTypeInfo) from.getResource());
         Undo undo = new Undo();
-        String step = "creating the table";
+        String step = CREATING;
         try {
-            SimpleFeatureType type = tableType(from, data.getSchema());
+            SimpleFeatureType type = tableType(from, data.getSchema(), Arrays.asList(target.getTypeNames()));
             String table = type.getTypeName();
             undo.add(() -> dropTable(target, table));
             target.createSchema(type);
@@ -162,16 +182,30 @@ public class CopyTools {
             step = "publishing the layer";
             LayerInfo copy = describe(from, store, table);
             copyStyle(from, copy, store.getWorkspace(), undo);
-            if (old != null) unpublish(old, undo);
-            publish(copy, undo);
-            Map<String, Object> out = Views.published(copy, old == null, old == null ? List.of() : dropOldTable(old, store, target));
+            List<String> warnings = new ArrayList<>();
+            if (old == null) {
+                publish(copy, undo);
+            } else {
+                String replaced = ownTable((FeatureTypeInfo) old.getResource());
+                replace(old, copy, type, undo);
+                copy = old;
+                emptyTiles(old, warnings);
+                if (replaced != null) dropReplaced(replaced, target, warnings);
+            }
+            Map<String, Object> out = Views.published(copy, old == null, warnings);
             out.put("features", features);
             return out;
         } catch (IOException | RuntimeException e) {
             String failed = step;
             LOG.log(Level.WARNING, e, () -> "gs_copy_layer failed while " + failed + " for " + from.prefixedName());
-            String left = undo.run() ? "nothing changed" : "not everything could be undone, ask an administrator to check the target layer";
-            throw new ToolException(COPY_FAILED + "failed while " + step + "; " + left);
+            boolean clean = undo.run();
+            // A JDBC store can keep a wrong map of column types after a table it could not make, and then fails for every later table.
+            if (failed.equals(CREATING)) catalog.getResourcePool().clear(store);
+            String left = clean ? "nothing changed" : "not everything could be undone, ask an administrator to check the target layer";
+            throw new ToolException(COPY_FAILED + "failed while " + failed + "; " + left);
+        } catch (Error e) {
+            undo.run();
+            throw e;
         }
     }
 
@@ -188,10 +222,17 @@ public class CopyTools {
             if (layer instanceof SecuredLayerInfo) throw new ToolException(NOT_WRITABLE + "you cannot replace the layer of this name");
             return layer;
         }
-        if (resource != null || layer != null || catalog.getLayerGroupByName(ws, name) != null) {
+        Catalog all = everything();
+        if (all.getResourceByName(ws.getName(), name, ResourceInfo.class) != null || all.getLayerByName(ws.getName() + ":" + name) != null
+                || all.getLayerGroupByName(ws.getName(), name) != null) {
             throw new ToolException(NAME_TAKEN + "the target workspace has another layer of this name");
         }
         return null;
+    }
+
+    /** The catalog without the caller's rules. Only for yes or no questions; the answer never names what the caller cannot see. */
+    private Catalog everything() {
+        return GeoServerExtensions.bean("rawCatalog") instanceof Catalog raw ? raw : catalog;
     }
 
     private static SimpleFeatureSource data(FeatureTypeInfo from) {
@@ -206,9 +247,12 @@ public class CopyTools {
         throw new ToolException(NOT_VECTOR + "only layers with one geometry and plain attributes can be copied");
     }
 
-    private static SimpleFeatureType tableType(LayerInfo from, SimpleFeatureType schema) {
+    private static SimpleFeatureType tableType(LayerInfo from, SimpleFeatureType schema, List<String> tables) {
         SimpleFeatureTypeBuilder builder = new SimpleFeatureTypeBuilder();
-        builder.setName(stem(from.getName()) + "_" + stamp());
+        String table;
+        do table = stem(from.getName()) + "_" + stamp();
+        while (tables.contains(table));
+        builder.setName(table);
         for (AttributeDescriptor d : schema.getAttributeDescriptors()) {
             Class<?> binding = d.getType().getBinding();
             if (d instanceof GeometryDescriptor g) {
@@ -217,11 +261,20 @@ public class CopyTools {
                 builder.add(g.getLocalName(), binding,
                         g.getCoordinateReferenceSystem() == null ? ((FeatureTypeInfo) from.getResource()).getCRS() : g.getCoordinateReferenceSystem());
             } else {
-                builder.add(d.getLocalName(), binding);
+                builder.add(d.getLocalName(), columnType(binding));
             }
         }
         builder.setDefaultGeometry(schema.getGeometryDescriptor().getLocalName());
         return builder.buildFeatureType();
+    }
+
+    static Class<?> columnType(Class<?> type) {
+        return PLAIN_TYPES.contains(type) ? type : String.class;
+    }
+
+    static Object columnValue(Object value, Class<?> type) {
+        if (value == null || type != String.class) return value;
+        return value instanceof Object[] list ? Arrays.deepToString(list) : value.toString();
     }
 
     private static String stem(String layer) {
@@ -241,11 +294,13 @@ public class CopyTools {
                 while (from.hasNext()) {
                     SimpleFeature feature = from.next();
                     SimpleFeature row = to.next();
-                    for (AttributeDescriptor d : type.getAttributeDescriptors()) row.setAttribute(d.getLocalName(), feature.getAttribute(d.getLocalName()));
+                    for (AttributeDescriptor d : type.getAttributeDescriptors()) {
+                        row.setAttribute(d.getLocalName(), columnValue(feature.getAttribute(d.getLocalName()), d.getType().getBinding()));
+                    }
                     to.write();
                     count++;
                 }
-            } catch (IOException | RuntimeException e) {
+            } catch (IOException | RuntimeException | Error e) {
                 transaction.rollback();
                 throw e;
             }
@@ -273,6 +328,7 @@ public class CopyTools {
                 ft.setNativeBoundingBox(source.getNativeBoundingBox());
                 ft.setLatLonBoundingBox(source.getLatLonBoundingBox());
             }
+            ft.getMetadata().put(TABLE_MARK, table);
             LayerInfo layer = builder.buildLayer(ft);
             layer.setAttribution(from.getAttribution());
             return layer;
@@ -280,6 +336,16 @@ public class CopyTools {
             throw e;
         } catch (Exception e) {
             throw new IOException(e);
+        }
+    }
+
+    /** Refuses before anything is made when the name of the private style belongs to a style of someone else. */
+    private void checkStyle(LayerInfo from, WorkspaceInfo ws) {
+        StyleInfo source = from.getDefaultStyle();
+        if (source == null || source.getWorkspace() == null) return;
+        StyleInfo style = catalog.getStyleByName(ws, STYLE_PREFIX + from.getName());
+        if (style != null && !from.getName().equals(style.getMetadata().get(STYLE_MARK, String.class))) {
+            throw new ToolException(NAME_TAKEN + "the target workspace has another style named '" + style.getName() + "'");
         }
     }
 
@@ -297,6 +363,7 @@ public class CopyTools {
             StyleInfo made = catalog.getFactory().createStyle();
             made.setName(name);
             made.setWorkspace(ws);
+            made.getMetadata().put(STYLE_MARK, name.substring(STYLE_PREFIX.length()));
             made.setFilename(name + source.getFilename().substring(source.getFilename().lastIndexOf('.')));
             // The file goes first: removing the style would only rename it.
             undo.add(() -> {
@@ -336,38 +403,131 @@ public class CopyTools {
         }
     }
 
-    // Only the stored objects can be added again: a catalog does not take back the proxies it hands out.
-    private void unpublish(LayerInfo layer, Undo undo) {
-        FeatureTypeInfo ft = (FeatureTypeInfo) layer.getResource();
-        LayerInfo storedLayer = ModificationProxy.unwrap(layer);
-        ResourceInfo storedResource = ModificationProxy.unwrap(ft);
-        catalog.remove(layer);
-        undo.add(() -> catalog.add(storedLayer));
-        catalog.remove(ft);
-        undo.add(() -> catalog.add(storedResource));
-    }
-
     private void publish(LayerInfo layer, Undo undo) {
         FeatureTypeInfo ft = (FeatureTypeInfo) layer.getResource();
+        undo.add(() -> {
+            if (ft.getId() != null && catalog.getFeatureType(ft.getId()) != null) catalog.remove(ft);
+        });
         catalog.add(ft);
-        undo.add(() -> catalog.remove(ft));
+        undo.add(() -> {
+            if (layer.getId() != null && catalog.getLayer(layer.getId()) != null) catalog.remove(layer);
+        });
         catalog.add(layer);
-        undo.add(() -> catalog.remove(layer));
     }
 
-    /** Only a table an earlier copy made and no other layer shows; the new layer is out by now, so a failure is a warning. */
-    private List<String> dropOldTable(LayerInfo old, DataStoreInfo store, DataStore target) {
-        String table = old.getResource().getNativeName();
-        String stem = stem(old.getName());
-        List<String> warnings = new ArrayList<>();
-        if (!table.startsWith(stem) || !STAMP.matcher(table.substring(stem.length())).matches()) return warnings;
+    // In place: removing a layer also removes its access rules, and leaves a moment without the layer.
+    private void replace(LayerInfo old, LayerInfo copy, SimpleFeatureType table, Undo undo) {
+        FeatureTypeInfo type = (FeatureTypeInfo) old.getResource();
+        FeatureTypeInfo typeBefore = catalog.getFactory().createFeatureType();
+        assign(typeBefore, type);
+        List<AttributeTypeInfo> columnsBefore = List.copyOf(type.getAttributes());
+        LayerInfo before = catalog.getFactory().createLayer();
+        assign(before, old);
+        undo.add(() -> emptyTiles(old, new ArrayList<>()));
+        undo.add(() -> {
+            FeatureTypeInfo now = catalog.getFeatureType(type.getId());
+            assign(now, typeBefore);
+            now.getAttributes().clear();
+            now.getAttributes().addAll(columnsBefore);
+            catalog.save(now);
+        });
+        keepColumns(type, table);
+        assign(type, (FeatureTypeInfo) copy.getResource());
+        catalog.save(type);
+        undo.add(() -> {
+            LayerInfo now = catalog.getLayer(old.getId());
+            assign(now, before);
+            catalog.save(now);
+        });
+        assign(old, copy);
+        catalog.save(old);
+    }
+
+    // The columns an administrator chose to show. One that left the source must go, the catalog refuses it; an empty list would show every column.
+    private static void keepColumns(FeatureTypeInfo type, SimpleFeatureType table) {
+        if (type.getAttributes().isEmpty()) return;
+        type.getAttributes().removeIf(column -> {
+            try {
+                String source = column.getSource() == null ? "\"" + column.getName() + "\"" : column.getSource();
+                return Arrays.stream(DataUtilities.attributeNames(ECQL.toExpression(source))).anyMatch(name -> table.getDescriptor(name) == null);
+            } catch (CQLException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        if (type.getAttributes().isEmpty()) throw new IllegalStateException("none of the columns chosen for " + type.prefixedName() + " is left");
+    }
+
+    /** What a copy sets on a feature type; everything else an administrator set on the target stays. */
+    private static void assign(FeatureTypeInfo to, FeatureTypeInfo from) {
+        to.setNativeName(from.getNativeName());
+        to.setTitle(from.getTitle());
+        to.setAbstract(from.getAbstract());
+        to.getKeywords().clear();
+        to.getKeywords().addAll(from.getKeywords());
+        to.setNativeCRS(from.getNativeCRS());
+        to.setSRS(from.getSRS());
+        to.setProjectionPolicy(from.getProjectionPolicy());
+        to.setNativeBoundingBox(from.getNativeBoundingBox());
+        to.setLatLonBoundingBox(from.getLatLonBoundingBox());
+        String mark = from.getMetadata().get(TABLE_MARK, String.class);
+        if (mark == null) to.getMetadata().remove(TABLE_MARK);
+        else to.getMetadata().put(TABLE_MARK, mark);
+    }
+
+    private static void assign(LayerInfo to, LayerInfo from) {
+        to.setAttribution(from.getAttribution());
+        to.setDefaultStyle(from.getDefaultStyle());
+        to.getStyles().clear();
+        to.getStyles().addAll(from.getStyles());
+    }
+
+    /**
+     * GeoWebCache does not notice that a layer shows another table. It is not a dependency and some deployments run without it, so it is called by the name
+     * of its bean.
+     */
+    private void emptyTiles(LayerInfo layer, List<String> warnings) {
+        Object cache;
         try {
-            if (catalog.getFeatureTypesByDataStore(store).stream().noneMatch(ft -> table.equals(ft.getNativeName()))) dropTable(target, table);
+            cache = GeoServerExtensions.bean("gwcFacade");
+        } catch (NoSuchBeanDefinitionException e) {
+            return;
+        }
+        try {
+            Method truncate = cache.getClass().getMethod("truncate", String.class);
+            truncate.invoke(cache, layer.prefixedName());
+            for (LayerGroupInfo group : everything().getLayerGroups()) {
+                if (new LayerGroupHelper(group).allLayers().stream().anyMatch(l -> l != null && layer.getId().equals(l.getId()))) truncate.invoke(cache, group.prefixedName());
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            LOG.log(Level.WARNING, e, () -> "gs_copy_layer cannot empty the tile cache of " + layer.prefixedName());
+            warnings.add("Old tiles of '" + layer.prefixedName() + "' may still be shown until they expire");
+        }
+    }
+
+    /** The table of the layer when an earlier copy made it, or null. */
+    private static String ownTable(FeatureTypeInfo ft) {
+        String table = ft.getMetadata().get(TABLE_MARK, String.class);
+        return ft.getNativeName().equals(table) ? table : null;
+    }
+
+    /** The new table is out by now, so a failure is a warning. The warning does not say why: the caller may not see the other layer. */
+    private void dropReplaced(String table, DataStore target, List<String> warnings) {
+        try {
+            if (!isUsed(table)) {
+                dropTable(target, table);
+                return;
+            }
+            LOG.log(Level.INFO, () -> "gs_copy_layer keeps the table " + table + ", another layer uses it");
         } catch (IOException | RuntimeException e) {
             LOG.log(Level.WARNING, e, () -> "gs_copy_layer cannot remove the replaced table " + table);
-            warnings.add("The replaced table '" + table + "' could not be removed");
         }
-        return warnings;
+        warnings.add("The replaced table '" + table + "' was not removed");
+    }
+
+    // The stamp makes the name unique, so any layer that names the table is taken as a user of it, whatever its store is called or points to.
+    private boolean isUsed(String table) {
+        return everything().getFeatureTypes().stream().anyMatch(ft -> table.equalsIgnoreCase(ft.getNativeName())
+                || ft.getMetadata().get(FeatureTypeInfo.JDBC_VIRTUAL_TABLE) instanceof VirtualTable view && view.getSql().contains(table));
     }
 
     private static void dropTable(DataStore target, String table) throws IOException {
