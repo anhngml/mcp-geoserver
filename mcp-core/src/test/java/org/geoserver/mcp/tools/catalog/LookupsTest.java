@@ -8,6 +8,7 @@ import static org.mockito.Mockito.when;
 
 import org.geoserver.catalog.Catalog;
 import org.geoserver.catalog.LayerGroupInfo;
+import org.geoserver.catalog.LayerInfo;
 import org.geoserver.catalog.StoreInfo;
 import org.geoserver.catalog.StyleInfo;
 import org.geoserver.catalog.WorkspaceInfo;
@@ -29,6 +30,17 @@ class LookupsTest {
         e = assertThrows(ToolException.class, () -> Lookups.layerGroup(catalog, "", "g"));
         assertEquals("Layer group 'g' not found", e.getMessage());
         assertThrows(ToolException.class, () -> Lookups.layerGroup(catalog, "w", "g"));
+    }
+
+    @Test
+    void layerToChangeRefusesAnotherLayerThanTheOneNamed() {
+        LayerInfo other = mock(LayerInfo.class);
+        when(other.prefixedName()).thenReturn("w:l");
+        when(catalog.getLayerByName("v:l")).thenReturn(other);
+        when(catalog.getLayerByName("w:l")).thenReturn(other);
+        ToolException e = assertThrows(ToolException.class, () -> Lookups.layerToChange(catalog, null, "v:l"));
+        assertEquals("Layer 'v:l' not found", e.getMessage());
+        assertSame(other, Lookups.layerToChange(catalog, "w", "l"));
     }
 
     @Test
