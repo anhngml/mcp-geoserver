@@ -46,13 +46,13 @@ Write
   - After a replacement the cached tiles of the layer, and of the layer groups that hold it, are removed when GeoWebCache runs in the same GeoServer; a failure there is a warning. A tile that was being drawn during the replacement can still be stored with the old data.
   - Calls run one after another in one GeoServer process. Two GeoServers that share a catalog do not wait for each other.
   - Every refusal starts with a code: `not_found` (layer, workspace or store), `not_vector`, `not_writable`, `name_taken`, `bad_column`, `schema_mismatch`, `copy_failed`.
-- `gs_update_layer(name, title?, abstract?, defaultStyle?, styles[]?, enabled?, advertised?)`
-- `gs_set_time_dimension(name, enabled?, attribute?, endAttribute?, presentation?, resolution?, defaultValue?, referenceValue?, nearestMatch?)`: vector layers need `attribute`; DISCRETE_INTERVAL needs `resolution` in ms
+- `gs_update_layer(name, title?, abstract?, defaultStyle?, styles[]?, enabled?, advertised?)`: `name` is `workspace:name`
+- `gs_set_time_dimension(name, enabled?, attribute?, endAttribute?, presentation?, resolution?, defaultValue?, referenceValue?, nearestMatch?)`: `name` is `workspace:name`; vector layers need `attribute`; DISCRETE_INTERVAL needs `resolution` in ms
 - `gs_put_style(name, workspace?, body, format?)`: format `sld` by default, `css`, `ysld`, `mbstyle` with their extension
 - `gs_create_layer_group(name, workspace?, title?, layers[], styles[]?, mode?)`
 - `gs_update_layer_group(name, workspace?, title?, abstract?, mode?, keywords[]?, add[]?, addStyles[]?, remove[]?, layers[]?, styles[]?)`: members may be layers or groups; `layers` replaces the list and excludes add/remove; a group cannot become empty
-- `gs_generate_style(layer, attribute, method, classes?, ramp?, name?, workspace?, setDefault?)`: method categorized (up to 50 values) or equalInterval, quantile, jenks (numeric, 2 to 20 classes); stored through gs_put_style; returns rules, plus the SLD in verbose mode
-- `gs_delete(kind, workspace?, name, recurse?)`
+- `gs_generate_style(layer, attribute, method, classes?, ramp?, name?, workspace?, setDefault?)`: `layer` is `workspace:name`; method categorized (up to 50 values) or equalInterval, quantile, jenks (numeric, 2 to 20 classes); stored through gs_put_style; returns rules, plus the SLD in verbose mode
+- `gs_delete(kind, workspace?, name, recurse?)`: a layer is `workspace:name`, or `workspace` with `name`; a plain name, a `workspace` that differs from the one in `name`, or a layer that is not in that workspace is refused and nothing is deleted
 - `gs_reload()`
 
 Data

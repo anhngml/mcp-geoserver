@@ -30,6 +30,21 @@ public final class Lookups {
         return layer;
     }
 
+    /**
+     * The layer a tool may change or delete. Catalog.getLayerByName falls back to a layer of that name in another workspace, so the name must carry its
+     * workspace and the layer found must be that very one.
+     */
+    public static LayerInfo layerToChange(Catalog catalog, String workspace, String name) {
+        String full = name.contains(":") ? name : qualified(workspace, name);
+        if (!full.matches("[^:]+:[^:]+")) throw new ToolException("Layer '" + name + "' does not say its workspace; pass workspace:name");
+        if (workspace != null && !workspace.isBlank() && !full.startsWith(workspace + ":")) {
+            throw new ToolException("Layer '" + name + "' is not in workspace '" + workspace + "'");
+        }
+        LayerInfo layer = catalog.getLayerByName(full);
+        if (layer == null || !full.equals(layer.prefixedName())) throw notFound("Layer", full);
+        return layer;
+    }
+
     public static StyleInfo style(Catalog catalog, String workspace, String name) {
         StyleInfo style = workspace == null || workspace.isBlank()
                 ? catalog.getStyleByName(name)

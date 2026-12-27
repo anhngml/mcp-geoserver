@@ -70,7 +70,7 @@ public class AdminTools {
             public McpSchema.Tool definition() {
                 return McpSchema.Tool.builder("gs_delete", Schema.object()
                         .enumeration("kind", null, true, Keys.WORKSPACE, Keys.STORE, Keys.LAYER, Keys.STYLE, "layergroup")
-                        .string(Keys.WORKSPACE, "Store: required; style, layergroup: optional; layer: unused, qualify name instead", false)
+                        .string(Keys.WORKSPACE, "Store: required; style, layergroup: optional; layer: required unless name is workspace:name", false)
                         .string("name", null, true)
                         .bool(RECURSE, "Also delete everything that depends on it", false).build())
                         .description("Delete a catalog object. Without recurse, refuses if other objects still reference it.").build();
@@ -83,7 +83,7 @@ public class AdminTools {
                 CatalogInfo target = switch (kind) {
                     case Keys.WORKSPACE -> Lookups.workspace(catalog, name);
                     case Keys.STORE -> Lookups.store(catalog, args.string(Keys.WORKSPACE), name);
-                    case Keys.LAYER -> Lookups.layer(catalog, name);
+                    case Keys.LAYER -> Lookups.layerToChange(catalog, ws, name);
                     case Keys.STYLE -> Lookups.style(catalog, ws, name);
                     case "layergroup" -> Lookups.layerGroup(catalog, ws, name);
                     default -> throw new ToolException("Unknown kind '" + kind + "'");
@@ -128,7 +128,7 @@ public class AdminTools {
         return switch (kind) {
             case Keys.WORKSPACE -> Keys.REST_WORKSPACES + name;
             case Keys.STORE -> Keys.REST_WORKSPACES + ws + "/" + (target instanceof org.geoserver.catalog.CoverageStoreInfo ? "coveragestores/" : "datastores/") + name;
-            case Keys.LAYER -> "/rest/layers/" + name;
+            case Keys.LAYER -> "/rest/layers/" + ((LayerInfo) target).prefixedName();
             case Keys.STYLE -> ws == null ? "/rest/styles/" + name : Keys.REST_WORKSPACES + ws + "/styles/" + name;
             default -> ws == null ? "/rest/layergroups/" + name : Keys.REST_WORKSPACES + ws + "/layergroups/" + name;
         };

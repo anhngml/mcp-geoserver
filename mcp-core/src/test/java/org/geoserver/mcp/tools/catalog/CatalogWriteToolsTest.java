@@ -9,11 +9,14 @@ import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.File;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.geoserver.catalog.Catalog;
 import org.geoserver.catalog.CoverageStoreInfo;
 import org.geoserver.catalog.DataStoreInfo;
+import org.geoserver.catalog.LayerInfo;
+import org.geoserver.catalog.ResourceInfo;
 import org.geoserver.catalog.StyleInfo;
 import org.geoserver.mcp.McpToolTestSupport;
 import org.geoserver.mcp.tool.ToolException;
@@ -217,6 +220,78 @@ public class CatalogWriteToolsTest extends McpToolTestSupport {
         run(t, Map.of("kind", "store", "workspace", "del", "name", "bm", "recurse", true));
         assertNull(getCatalog().getCoverageStoreByName("del", "bm"));
         assertNull(getCatalog().getLayerByName("del:two"));
+    }
+
+    private static final List<String> SAME_NAME = List.of("cite:onlycite", "cite:twice", "sf:twice");
+
+    private void publishSameNames() throws Exception {
+        var publish = tool(new LayerTools(getCatalog()).tools(), "gs_publish_layer");
+        run(publish, Map.of("workspace", "cite", "store", "cite", "nativeName", "Buildings", "name", "onlycite"));
+        run(publish, Map.of("workspace", "cite", "store", "cite", "nativeName", "Buildings", "name", "twice"));
+        run(publish, Map.of("workspace", "sf", "store", "sf", "nativeName", "PrimitiveGeoFeature", "name", "twice"));
+        for (String layer : SAME_NAME) assertNotNull(layer, getCatalog().getLayerByName(layer));
+    }
+
+    private static Map<String, Object> with(Map<String, Object> a, Map<String, Object> b) {
+        Map<String, Object> all = new HashMap<>(a);
+        all.putAll(b);
+        return all;
+    }
+
+    @Test
+    public void deleteLayerRefusesANameThatIsNotExactlyThatLayer() throws Exception {
+        publishSameNames();
+        var delete = tool(new AdminTools(getCatalog(), getGeoServer()).tools(), "gs_delete");
+        for (boolean recurse : new boolean[] {false, true}) {
+            for (Map<String, Object> bad : List.<Map<String, Object>>of(
+                    Map.of("workspace", "sf", "name", "onlycite"), Map.of("name", "sf:onlycite"), Map.of("name", "onlycite"),
+                    Map.of("name", "twice"), Map.of("workspace", " ", "name", "twice"), Map.of("workspace", "sf", "name", "cite:twice"),
+                    Map.of("workspace", "nope", "name", "twice"), Map.of("name", ":twice"), Map.of("workspace", "sf", "name", "sf:sf:twice"))) {
+                assertThrows(bad.toString(), ToolException.class, () -> run(delete, with(bad, Map.of("kind", "layer", "recurse", recurse))));
+                for (String layer : SAME_NAME) assertNotNull(bad + " removed " + layer, getCatalog().getLayerByName(layer));
+            }
+        }
+    }
+
+    @Test
+    public void deleteLayerRemovesOnlyTheLayerOfThatWorkspace() throws Exception {
+        var delete = tool(new AdminTools(getCatalog(), getGeoServer()).tools(), "gs_delete");
+        for (Map<String, Object> good : List.<Map<String, Object>>of(
+                Map.of("name", "sf:twice"), Map.of("workspace", "sf", "name", "twice"), Map.of("workspace", "sf", "name", "sf:twice"))) {
+            publishSameNames();
+            run(delete, with(good, Map.of("kind", "layer")));
+            assertTrue(good.toString(), getCatalog().getLayers().stream().noneMatch(l -> "sf:twice".equals(l.prefixedName())));
+            assertNull(getCatalog().getFeatureTypeByName("sf", "twice"));
+            assertNotNull(getCatalog().getFeatureTypeByName("cite", "twice"));
+            assertEquals("cite:twice", getCatalog().getLayerByName("cite:twice").prefixedName());
+        }
+    }
+
+    @Test
+    public void toolsThatChangeALayerRefuseANameThatIsNotExactlyThatLayer() throws Exception {
+        publishSameNames();
+        Catalog c = getCatalog();
+        var update = tool(new LayerTools(c).tools(), "gs_update_layer");
+        var time = tool(new DimensionTools(c).tools(), "gs_set_time_dimension");
+        var style = tool(new StyleGeneratorTools(c).tools(), "gs_generate_style");
+        for (String bad : List.of("onlycite", "sf:onlycite", "twice")) {
+            assertThrows(bad, ToolException.class, () -> run(update, Map.of("name", bad, "title", "changed")));
+            assertThrows(bad, ToolException.class, () -> run(time, Map.of("name", bad, "enabled", false, "attribute", "FID")));
+            assertThrows(bad, ToolException.class, () -> run(style, Map.of("layer", bad, "attribute", "FID", "method", "categorized", "name", "changed", "setDefault", true)));
+        }
+        Map<String, Object> elsewhere = Map.of("workspace", "sf", "name", "cite:twice", "title", "changed", "attribute", "FID");
+        assertThrows(ToolException.class, () -> run(update, elsewhere));
+        assertThrows(ToolException.class, () -> run(time, elsewhere));
+        for (String name : SAME_NAME) {
+            LayerInfo layer = c.getLayerByName(name);
+            assertFalse(name, "changed".equals(layer.getResource().getTitle()));
+            assertNull(name, layer.getResource().getMetadata().get(ResourceInfo.TIME));
+            assertFalse(name, "changed".equals(layer.getDefaultStyle().getName()));
+        }
+        assertNull(c.getStyleByName("changed"));
+        run(update, Map.of("name", "sf:twice", "title", "changed"));
+        assertEquals("changed", c.getLayerByName("sf:twice").getResource().getTitle());
+        assertFalse("changed".equals(c.getLayerByName("cite:twice").getResource().getTitle()));
     }
 
     @Test

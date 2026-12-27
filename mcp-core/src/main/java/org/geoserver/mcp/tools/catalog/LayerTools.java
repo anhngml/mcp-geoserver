@@ -374,7 +374,7 @@ public class LayerTools {
         return new GsTool() {
             public McpSchema.Tool definition() {
                 return McpSchema.Tool.builder("gs_update_layer", Schema.object()
-                        .string("name", Keys.DESC_LAYER_NAME, true)
+                        .string("name", Keys.DESC_LAYER_TO_CHANGE, true)
                         .string(Keys.TITLE, null, false)
                         .string(Keys.ABSTRACT, null, false)
                         .string(Keys.DEFAULT_STYLE, "Style name, optionally workspace:name", false)
@@ -384,7 +384,7 @@ public class LayerTools {
                         .description("Update layer metadata, default style, additional styles, enabled and advertised flags").build();
             }
             public Object call(ToolContext ctx, Args args) {
-                LayerInfo layer = Lookups.layer(catalog, args.string("name"));
+                LayerInfo layer = Lookups.layerToChange(catalog, args.string(Keys.WORKSPACE, null), args.string("name"));
                 ResourceInfo resource = layer.getResource();
                 applyUpdate(layer, resource, args);
                 ctx.trace().curl("PUT", "/rest/layers/" + layer.prefixedName() + Keys.JSON_EXT, Keys.APPLICATION_JSON,
