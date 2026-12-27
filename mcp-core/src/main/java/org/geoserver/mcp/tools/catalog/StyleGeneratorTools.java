@@ -58,7 +58,7 @@ public class StyleGeneratorTools {
         return new GsTool() {
             public McpSchema.Tool definition() {
                 return McpSchema.Tool.builder("gs_generate_style", Schema.object()
-                        .string(Keys.LAYER, Keys.DESC_LAYER_NAME + "; its data drives the classes", true)
+                        .string(Keys.LAYER, Keys.DESC_LAYER_TO_CHANGE + "; its data drives the classes", true)
                         .string(ATTRIBUTE, null, true)
                         .enumeration("method", "categorized: one rule per distinct value (up to " + MAX_CATEGORIES + "); equalInterval, quantile, jenks: numeric classes", true,
                                 CATEGORIZED, "equalInterval", "quantile", "jenks")
@@ -77,7 +77,7 @@ public class StyleGeneratorTools {
     }
 
     Map<String, Object> call(ToolContext ctx, Args args) throws Exception {
-        LayerInfo layer = Lookups.layer(catalog, args.string(Keys.LAYER));
+        LayerInfo layer = Lookups.layerToChange(catalog, null, args.string(Keys.LAYER));
         if (!(layer.getResource() instanceof FeatureTypeInfo ft)) throw new ToolException("Layer '" + layer.prefixedName() + "' is not a vector layer");
         String attribute = args.string(ATTRIBUTE);
         String method = args.string("method");
